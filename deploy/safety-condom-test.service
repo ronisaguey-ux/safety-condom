@@ -1,0 +1,14 @@
+[Unit]
+Description=safety-condom guardrail daemon (test)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/home/roni-saguey/.local/bin/node /home/roni/Roni_workspace/security/safety-condom/dist/daemon.js serve /tmp/opencode/test-guard.json
+Restart=on-failure
+RestartSec=2
+Environment=SAFETY_CONDOM_CONFIG=/tmp/opencode/test-guard.json
+Environment=NODE_OPTIONS=--max-old-space-size=4096
+
+[Install]
+WantedBy=default.target
