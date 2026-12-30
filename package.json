@@ -1,0 +1,27 @@
+{
+  "name": "safety-condom",
+  "version": "0.1.0",
+  "description": "Local guardrail stack for OpenCode agents: Llama Prompt Guard 2 22M->86M injection cascade, Merlin tool-call classifier and LlamaFirewall AlignmentCheck - fully configurable and logged.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "safety-condom": "dist/cli.js",
+    "tc-guardd": "dist/daemon.js"
+  },
+  "scripts": {
+    "build": "tsgo",
+    "typecheck": "tsgo --noEmit",
+    "test": "bash test/run.sh",
+    "download-models": "node dist/cli.js fetch-models"
+  },
+  "dependencies": {
+    "onnxruntime-node": "1.31.1",
+    "@huggingface/tokenizers": "0.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0",
+    "@typescript/native-preview": "^7.0.0-dev.20260707.2"
+  }
+}
