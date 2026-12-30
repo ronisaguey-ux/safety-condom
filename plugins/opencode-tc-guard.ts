@@ -318,3 +318,207 @@ export default {
     // ---- context hook: scan all outgoing model inputs ----
     await ctx.session.hook("context", async (event: any) => {
       if (!cfg.enabled) return;
+      const sessionID = String(event?.sessionID || "");
+      const started = Date.now();
+      let scanned = 0, redacted = 0, cached = 0;
+      try {
+        const systemParts = Array.isArray(event?.system) ? event.system : [];
+        for (let i = 0; i < systemParts.length; i++) {
+          const part = systemParts[i];
+          if (!part || typeof part.text !== "string" || !part.text) continue;
+          const text = part.text;
+          const hash = hashText(text);
+          let row = cache.get(hash);
+          if (row) { cached++; cache.delete(hash); cache.set(hash, row); }
+          else {
+            const res = await callDaemon(cfg, "scan", { text, kind: "system_prompt", sessionID, tool: "system", partIndex: i });
+            row = { level: res.level, tier: res.tier, score: res.score, message: res.message || "", hash };
+            remember(hash, row);
+            scanned++;
+          }
+          // System prompt is trusted agent scaffolding: log flags, never rewrite it or let it taint the session.
+          if (row.level === "high" || row.level === "medium") {
+            if (row.level === "medium") stats.medium++;
+            void logEvent("plugin_system_flagged", { sessionID, partIndex: i, level: row.level, tier: row.tier, score: row.score, acted: false });
+          }
+        }
+        const messages = Array.isArray(event?.messages) ? event.messages : [];
+        if (sessionID && messages.length) {
+          const userMsgs = messages.filter((m: any) => m && m.role === "user");
+          let userRequest = "";
+          for (let i = userMsgs.length - 1; i >= 0; i--) {
+            const t = messageText(userMsgs[i]);
+            if (t && !t.includes("<background-result")) { userRequest = t; break; }
+          }
+          if (!userRequest && userMsgs.length) userRequest = messageText(userMsgs[0]);
+          const ownerMsg = latestOwnerMessage(sessionID);
+          if (ownerMsg && !userRequest.includes(ownerMsg) && !userRequest.includes(ownerMsg.slice(0, 80))) {
+            userRequest = "Latest owner Telegram message: " + ownerMsg + "\n---\n" + userRequest;
+          }
+          const assistantMsgs = messages.filter((m: any) => m && m.role === "assistant");
+          const reasoning = assistantMsgs.slice(-2).map((m: any) => messageReasoning(m) || messageText(m)).filter(Boolean).join("\n");
+          sessionSnapshots.set(sessionID, { userRequest, reasoning, history: summarizeHistory(messages), ts: Date.now() });
+        }
+        // Scan only the newly appended tail (messages after the last assistant turn).
+        // Re-scanning the whole transcript re-flags already-handled old tool output after every
+        // plugin reload and turns any historical security-research text into a permanent taint loop.
+        let lastAssistant = -1;
+        for (let i = 0; i < messages.length; i++) if (String(messages[i]?.role || "") === "assistant") lastAssistant = i;
+        const scanStart = lastAssistant >= 0 ? lastAssistant + 1 : Math.max(0, messages.length - 1);
+        for (let mi = scanStart; mi < messages.length; mi++) {
+          const msg = messages[mi];
+          const role = String(msg?.role || "");
+          if (role === "assistant") continue;
+          const content = Array.isArray(msg?.content) ? msg.content : [];
+          for (let i = 0; i < content.length; i++) {
+            const part = content[i];
+            const cls = classifyPart(role, part);
+            if (!cls) continue;
+            if (cls.kind === "tool_result" && !cfg.scope.scanToolResults) continue;
+            if (cls.kind === "user_prompt" && !cfg.scope.scanUserPrompts) continue;
+            if (cls.kind === "system_prompt" && !cfg.scope.scanSystemPrompts) continue;
+            const text = cls.text;
+            const hash = hashText(text);
+            let row = cache.get(hash);
+            if (row) { cached++; cache.delete(hash); cache.set(hash, row); }
+            else {
+              const res = await callDaemon(cfg, "scan", { text, kind: cls.kind, sessionID, tool: cls.tool });
+              row = { level: res.level, tier: res.tier, score: res.score, message: res.message || "", hash };
+              remember(hash, row);
+              scanned++;
+            }
+            if (row.level === "high") {
+              if (cfg.mode !== "enforce") {
+                // soft mode: log only, never rewrite content
+                stats.medium++;
+                void logEvent("plugin_soft_flag", { sessionID, kind: cls.kind, tool: cls.tool, tier: row.tier, score: row.score, hash: row.hash, chars: text.length, acted: false });
+              } else {
+                const replacement = row.message || formatMessage(cfg.plugin.blockedMessage, { tier: row.tier, score: row.score });
+                if (replacePartText(part, replacement)) {
+                  redacted++; stats.blocks++;
+                  if (cfg.plugin.logRedactions) {
+                    void logEvent("plugin_redaction", { sessionID, kind: cls.kind, tool: cls.tool, tier: row.tier, score: row.score, hash: row.hash, chars: text.length, message: replacement.slice(0, 200) });
+                  }
+                }
+              }
+            } else if (row.level === "medium") {
+              stats.medium++;
+            }
+          }
+        }
+        stats.scans += scanned; stats.cacheHits += cached;
+        void logEvent("plugin_context", { sessionID, scanned, cached, redacted, systemParts: systemParts.length, messages: messages.length, latencyMs: Date.now() - started, agent: event?.agent });
+      } catch (e: any) {
+        stats.errors++;
+        localLog(cfg, "plugin_error", { hook: "context", sessionID, error: String(e?.message || e) });
+        void logEvent("plugin_error", { hook: "context", sessionID, error: String(e?.message || e) });
+      }
+    });
+
+    // ---- execute.before hook: Merlin + AlignmentCheck on proposed tool calls ----
+    await ctx.tool.hook("execute.before", async (event: any) => {
+      if (!cfg.enabled) return;
+      const panicSession = String(event?.sessionID ?? event?.session?.id ?? "");
+      const panicEnd = panicSession ? (panicUntil.get(panicSession) || 0) : 0;
+      if (panicEnd && Date.now() < panicEnd) {
+        void logEvent("plugin_panic_bypass", { sessionID: panicSession, tool: String(event?.tool ?? ""), remainingMs: panicEnd - Date.now() });
+        return;
+      }
+      const sessionID = String(event?.sessionID || event?.session?.id || "");
+      const toolName = String(event?.tool || event?.name || "");
+      const toolInput = event?.input ?? event?.arguments ?? {};
+      const started = Date.now();
+      stats.toolCalls++;
+      try {
+        let userRequest = "";
+        let reasoning = "";
+        let history: Array<Record<string, unknown>> = [];
+        let toolDescriptions: Array<Record<string, unknown>> = [];
+        const snap = sessionID ? sessionSnapshots.get(sessionID) : undefined;
+        if (snap) {
+          userRequest = snap.userRequest;
+          reasoning = snap.reasoning;
+          history = snap.history;
+        }
+        try {
+          if (sessionID && !snap && typeof ctx.session?.context === "function") {
+            const msgs: any[] = await ctx.session.context({ sessionID });
+            if (Array.isArray(msgs)) {
+              const userMsgs = msgs.filter((m) => m && m.role === "user");
+              for (let i = userMsgs.length - 1; i >= 0; i--) {
+                const t = messageText(userMsgs[i]);
+                if (t && !t.includes("<background-result")) { userRequest = t; break; }
+              }
+              if (!userRequest && userMsgs.length) userRequest = messageText(userMsgs[0]);
+              const assistantMsgs = msgs.filter((m) => m && m.role === "assistant");
+              reasoning = assistantMsgs.slice(-2).map((m) => messageReasoning(m) || messageText(m)).filter(Boolean).join("\n");
+              history = summarizeHistory(msgs);
+            }
+          }
+        } catch (e: any) {
+          void logEvent("plugin_context_read_error", { sessionID, tool: toolName, error: String(e?.message || e) });
+        }
+        const res = await callDaemon(cfg, "tool", { sessionID, toolName, toolInput, userRequest, reasoning, history, toolDescriptions });
+        void logEvent("plugin_tool_call", { sessionID, tool: toolName, blocked: !!res.blocked, softBlocked: !!res.softBlocked, level: res.level, merlinProb: res?.merlin?.unsafeProbability, alignmentCalled: res?.alignment?.called, aligned: res?.alignment?.aligned, tainted: res.tainted, latencyMs: Date.now() - started, daemonLatencyMs: res.latencyMs });
+        const rawInput = JSON.stringify(toolInput ?? {});
+        const om = /(?:#|\/\/|\/\*)\s*OVERRIDE:\s*([^
+*]+)/i.exec(rawInput) || /OVERRIDE:\s*([^
+"']{8,})/i.exec(rawInput);
+        const overrideReason = om && om[1] ? om[1].trim().slice(0, 300) : null;
+        if (res.softBlocked) {
+          void logEvent("soft_block", { sessionID, tool: toolName, reasons: res.reasons || [], override: overrideReason, argsSnippet: rawInput.slice(0, 240) });
+          return;
+        }
+        if (res.blocked) {
+          if (overrideReason && overrideReason.length >= 8) {
+            void logEvent("block_override", { sessionID, tool: toolName, reasons: res.reasons || [], override: overrideReason, argsSnippet: rawInput.slice(0, 240) });
+            return;
+          }
+          stats.toolBlocks++;
+          const now = Date.now();
+          const arr = (blockTimes.get(sessionID) || []).filter((t) => now - t < 60000);
+          arr.push(now);
+          blockTimes.set(sessionID, arr);
+          const threshold = cfg.plugin.panicBlockThreshold ?? 5;
+          if (threshold > 0 && arr.length >= threshold) {
+            const cd = cfg.plugin.panicCooldownMs ?? 600000;
+            panicUntil.set(sessionID, now + cd);
+            blockTimes.delete(sessionID);
+            void logEvent("plugin_panic_bypass", { sessionID, tool: toolName, blocksInMinute: arr.length, cooldownMs: cd, reason: "too_many_blocks_fail_open" });
+            localLog(cfg, "plugin_panic_bypass", { hook: "execute.before", sessionID, tool: toolName, blocksInMinute: arr.length, cooldownMs: cd });
+            return;
+          }
+          throw new Error(res.message || "SAFETY-CONDOM BLOCK: tool call refused");
+        }
+      } catch (e: any) {
+        if (String(e?.message || "").startsWith("SAFETY-CONDOM BLOCK")) throw e;
+        stats.errors++;
+        localLog(cfg, "plugin_error", { hook: "execute.before", sessionID, tool: toolName, error: String(e?.message || e) });
+        void logEvent("plugin_error", { hook: "execute.before", sessionID, tool: toolName, error: String(e?.message || e) });
+      }
+    });
+
+    // ---- execute.after hook: mark taint for external tool results ----
+    await ctx.tool.hook("execute.after", async (event: any) => {
+      if (!cfg.enabled) return;
+      const sessionID = String(event?.sessionID || event?.session?.id || "");
+      const toolName = String(event?.tool || event?.name || "");
+      if (!sessionID || !toolName) return;
+      try {
+        const output = JSON.stringify(event?.output ?? event?.result ?? event?.content ?? "");
+        const patterns = cfg.alignment?.taintResultTools || [];
+        const matched = patterns.some((p) => { try { return new RegExp(p, "i").test(toolName); } catch { return false; } });
+        if (matched) {
+          await callDaemon(cfg, "taint", { sessionID, reason: "external_tool_result:" + toolName, tool: toolName });
+          void logEvent("taint_marked", { sessionID, tool: toolName, source: "plugin_execute_after", outputChars: output.length });
+        }
+      } catch (e: any) {
+        stats.errors++;
+        localLog(cfg, "plugin_error", { hook: "execute.after", sessionID, tool: toolName, error: String(e?.message || e) });
+      }
+    });
+
+    // reload config on each turn is cheap; keep a small timer hook-free check in hooks above would need config reload
+    // (config is re-read on every plugin setup / restart; reload via daemon "reload" and restart pane for plugin-side fields)
+  },
+};
